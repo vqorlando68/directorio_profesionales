@@ -1,4 +1,4 @@
-CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
+CREATE OR REPLACE PACKAGE BODY            pkgcn_directorio_profesionales AS
     /*
     || =========================================================================
     || Paquete: pkgcn_directorio_profesionales (Body)
@@ -22,10 +22,28 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
         p_id_convenio  IN NUMBER DEFAULT NULL,
         p_id_aseg      IN NUMBER DEFAULT NULL
     ) RETURN VARCHAR2 IS
-        v_dias  VARCHAR2(200);
-        v_f_ini DATE;
-        v_f_fin DATE;
+        v_dias          VARCHAR2(200);
+        v_f_ini         DATE;
+        v_f_fin         DATE;
+        v_fecha_act     DATE := f_fecha_actual;
+        v_trunc_act     DATE := TRUNC(v_fecha_act);
+        v_hora_limite   VARCHAR2(5) := TO_CHAR(v_fecha_act + (3 / 24), 'HH24:MI');
+        v_id_aseg_eff   NUMBER := p_id_aseg;
     BEGIN
+        IF p_id_convenio IS NOT NULL THEN
+            BEGIN
+                SELECT e.id_tipo_aseguramiento
+                  INTO v_id_aseg_eff
+                  FROM tkr_entidades e
+                 WHERE e.id = p_id_convenio
+                   AND ROWNUM = 1;
+            EXCEPTION
+                WHEN NO_DATA_FOUND THEN
+                    v_id_aseg_eff := p_id_aseg;
+            END;
+            v_id_aseg_eff := COALESCE(v_id_aseg_eff, p_id_aseg);
+        END IF;
+
         IF p_fecha_inicio IS NOT NULL THEN
             IF INSTR(p_fecha_inicio, '/') > 0 THEN
                 v_f_ini := TRUNC(TO_DATE(SUBSTR(p_fecha_inicio, 1, 10), 'DD/MM/YYYY'));
@@ -33,7 +51,7 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
                 v_f_ini := TRUNC(TO_DATE(SUBSTR(p_fecha_inicio, 1, 10), 'YYYY-MM-DD'));
             END IF;
         ELSE
-            v_f_ini := TRUNC(f_fecha_actual + 1); -- Por defecto mañana
+            v_f_ini := v_trunc_act + 1; -- Por defecto mañana
         END IF;
 
         IF p_fecha_fin IS NOT NULL THEN
@@ -65,15 +83,32 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
           INTO v_dias
           FROM (
               SELECT DISTINCT h.dia_semana
-                FROM tkr_horarios_profesional h
-               WHERE h.id_usuario = p_id_usuario
-                 AND h.activo = 1
-                 AND (p_id_convenio IS NULL OR h.id_convenio = p_id_convenio OR h.id_convenio IS NULL)
-                 AND (p_id_aseg IS NULL OR h.id_tipo_aseguramiento = p_id_aseg OR h.id_tipo_aseguramiento IS NULL)
+                FROM (
+                    SELECT f.dia_semana, f.fecha_inicial, f.fecha_final, f.id_convenio, f.id_tipo_aseguramiento, f.hora_hasta
+                      FROM tkr_franjas_profesional f
+                     WHERE f.id_usuario = p_id_usuario
+                       AND f.activo = 1
+                    UNION ALL
+                    SELECT h0.dia_semana, h0.fecha_inicial, h0.fecha_final, h0.id_convenio, h0.id_tipo_aseguramiento, h0.hora_hasta
+                      FROM tkr_horarios_profesional h0
+                     WHERE h0.id_usuario = p_id_usuario
+                       AND h0.activo = 1
+                       AND NOT EXISTS (
+                           SELECT 1
+                             FROM tkr_franjas_profesional f3
+                            WHERE f3.id_usuario = p_id_usuario
+                              AND f3.dia_semana = h0.dia_semana
+                              AND f3.activo = 1
+                              AND TRUNC(NVL(f3.fecha_inicial, v_f_ini)) <= v_f_fin
+                              AND TRUNC(NVL(f3.fecha_final, v_f_fin)) >= v_f_ini
+                       )
+                ) h
+               WHERE (p_id_convenio IS NULL OR h.id_convenio IS NULL OR h.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = p_id_convenio))
+                 AND (v_id_aseg_eff IS NULL OR h.id_tipo_aseguramiento = v_id_aseg_eff OR h.id_tipo_aseguramiento IS NULL)
                  AND TRUNC(NVL(h.fecha_inicial, v_f_ini)) <= v_f_fin
                  AND TRUNC(NVL(h.fecha_final, v_f_fin)) >= v_f_ini
                  AND (
-                     (v_f_ini > TRUNC(f_fecha_actual) AND v_f_fin - v_f_ini >= 6)
+                     (v_f_ini > v_trunc_act AND v_f_fin - v_f_ini >= 6)
                      OR EXISTS (
                          SELECT 1
                            FROM (
@@ -95,10 +130,10 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
                             AND TRUNC(NVL(h.fecha_inicial, c.cal_dia)) <= c.cal_dia
                             AND TRUNC(NVL(h.fecha_final, c.cal_dia)) >= c.cal_dia
                             AND (
-                                c.cal_dia > TRUNC(f_fecha_actual)
+                                c.cal_dia > v_trunc_act
                                 OR (
-                                    c.cal_dia = TRUNC(f_fecha_actual)
-                                    AND h.hora_hasta >= TO_CHAR(f_fecha_actual + (3 / 24), 'HH24:MI')
+                                    c.cal_dia = v_trunc_act
+                                    AND h.hora_hasta >= v_hora_limite
                                 )
                             )
                      )
@@ -116,13 +151,26 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
         p_json_entrada IN  CLOB,
         p_json_salida  OUT CLOB
     ) IS
-        v_limite          NUMBER;
-        v_pagina          NUMBER;
-        v_offset          NUMBER;
-        v_total_registros NUMBER := 0;
-        v_total_paginas   NUMBER := 0;
-        v_devolver_uno    VARCHAR2(5);
-        v_json_arr        CLOB;
+        v_limite             NUMBER;
+        v_pagina             NUMBER;
+        v_offset             NUMBER;
+        v_total_registros    NUMBER := 0;
+        v_total_paginas      NUMBER := 0;
+        v_devolver_uno       VARCHAR2(5);
+        v_json_arr           CLOB;
+        v_id_especialidad    NUMBER;
+        v_id_convenio        NUMBER;
+        v_id_tipo_aseg_in    NUMBER;
+        v_id_tipo_aseg_eff   NUMBER;
+        v_modalidad          VARCHAR2(20);
+        v_busqueda           VARCHAR2(200);
+        v_busqueda_like      VARCHAR2(210);
+        v_excluir            VARCHAR2(4000);
+        v_excluir_csv        VARCHAR2(4010);
+        v_id_profesional     NUMBER;
+        v_fecha_ini_str      VARCHAR2(30);
+        v_fecha_fin_str      VARCHAR2(30);
+        v_url_base           VARCHAR2(500);
     BEGIN
         v_devolver_uno := UPPER(TRIM(COALESCE(
             JSON_VALUE(p_json_entrada, '$.p_devolver_uno'),
@@ -144,75 +192,55 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
             v_offset := (v_pagina - 1) * v_limite;
         END IF;
 
-        -- Conteo total de registros relacional multi-tabla evaluado con JSON_VALUE
-        SELECT COUNT(1)
-          INTO v_total_registros
-          FROM tkr_usuarios u
-         WHERE u.id_estado_usuario = 1
-           AND (
-               u.id_rol = 4 
-               OR EXISTS (SELECT 1 FROM tkr_roles_usuario ru WHERE ru.id_usuario = u.id AND ru.id_rol = 4)
-           )
-           AND EXISTS (
-               SELECT 1 
-                 FROM tkr_horarios_profesional h 
-                WHERE h.id_usuario = u.id 
-                  AND h.activo = 1
-           )
-           AND (
-               JSON_VALUE(p_json_entrada, '$.id_especialidad') IS NULL 
-               OR EXISTS (
-                   SELECT 1 
-                     FROM tkr_especialidades_usuario ue 
-                    WHERE ue.id_usuario = u.id 
-                      AND ue.id_especialidad = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_especialidad'))
-               )
-           )
-           AND (
-               JSON_VALUE(p_json_entrada, '$.id_convenio') IS NULL
-               OR EXISTS (
-                   SELECT 1 
-                     FROM tkr_horarios_profesional h
-                    WHERE h.id_usuario = u.id
-                      AND h.activo = 1
-                      AND (h.id_convenio = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio')) OR h.id_convenio IS NULL)
-               )
-           )
-           AND (
-               JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento') IS NULL
-               OR EXISTS (
-                   SELECT 1 
-                     FROM tkr_horarios_profesional h
-                    WHERE h.id_usuario = u.id
-                      AND h.activo = 1
-                      AND (h.id_tipo_aseguramiento = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento')) OR h.id_tipo_aseguramiento IS NULL)
-               )
-           )
-           AND (
-               JSON_VALUE(p_json_entrada, '$.modalidad') IS NULL
-               OR EXISTS (
-                   SELECT 1 
-                     FROM tkr_franjas_profesional f
-                    WHERE f.id_usuario = u.id
-                      AND f.activo = 1
-                      AND (f.modalidad = UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad'))) OR f.modalidad IS NULL)
-               )
-           )
-           AND (
-               JSON_VALUE(p_json_entrada, '$.busqueda') IS NULL
-               OR UPPER(u.nombres || ' ' || u.apellidos) LIKE '%' || UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.busqueda'))) || '%'
-               OR UPPER(u.correo_electronico) LIKE '%' || UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.busqueda'))) || '%'
-           )
-           AND (
-               JSON_VALUE(p_json_entrada, '$.id_profesionales_excluir') IS NULL
-               OR INSTR(',' || REPLACE(JSON_VALUE(p_json_entrada, '$.id_profesionales_excluir'), ' ', '') || ',', ',' || TO_CHAR(u.id) || ',') = 0
-           );
+        -- Extraer filtros JSON una sola vez para evitar re-evaluación por fila
+        v_id_especialidad := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_especialidad'));
+        v_id_convenio     := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio'));
+        v_id_tipo_aseg_in := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento'));
+        v_modalidad       := UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad')));
+        v_busqueda        := UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.busqueda')));
+        IF v_busqueda IS NOT NULL THEN
+            v_busqueda_like := '%' || v_busqueda || '%';
+        END IF;
+        v_excluir := REPLACE(JSON_VALUE(p_json_entrada, '$.id_profesionales_excluir'), ' ', '');
+        IF v_excluir IS NOT NULL THEN
+            v_excluir_csv := ',' || v_excluir || ',';
+        END IF;
+        v_id_profesional  := TO_NUMBER(COALESCE(JSON_VALUE(p_json_entrada, '$.id_profesional'), JSON_VALUE(p_json_entrada, '$.id_usuario')));
+        v_fecha_ini_str   := COALESCE(
+            JSON_VALUE(p_json_entrada, '$.fecha_a_partir_de'),
+            JSON_VALUE(p_json_entrada, '$.fecha_inicio'),
+            JSON_VALUE(p_json_entrada, '$.fecha_desde'),
+            JSON_VALUE(p_json_entrada, '$.fecha_inicial'),
+            JSON_VALUE(p_json_entrada, '$.fecha')
+        );
+        v_fecha_fin_str   := COALESCE(
+            JSON_VALUE(p_json_entrada, '$.fecha_fin'),
+            JSON_VALUE(p_json_entrada, '$.fecha_hasta'),
+            JSON_VALUE(p_json_entrada, '$.fecha_final')
+        );
 
-        v_total_paginas := CEIL(v_total_registros / v_limite);
+        -- Resolver tipo de aseguramiento efectivo una sola vez
+        v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
+        IF v_id_convenio IS NOT NULL THEN
+            BEGIN
+                SELECT e.id_tipo_aseguramiento
+                  INTO v_id_tipo_aseg_eff
+                  FROM tkr_entidades e
+                 WHERE e.id = v_id_convenio
+                   AND ROWNUM = 1;
+            EXCEPTION
+                WHEN NO_DATA_FOUND THEN
+                    v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
+            END;
+            v_id_tipo_aseg_eff := COALESCE(v_id_tipo_aseg_eff, v_id_tipo_aseg_in);
+        END IF;
 
-        -- Consulta paginada con extracción relacional JSON de profesionales
-        -- con la misma estructura oficial de p_consultar_detalle_profesional
-        SELECT COALESCE(
+        -- Obtener URL base de fotos una sola vez
+        v_url_base := pkgca_tkr_parametros.f_consulta_valor(-7);
+
+        -- Consulta única paginada con COUNT(1) OVER() y extracción relacional JSON de profesionales
+        SELECT NVL(MAX(prof.total_registros), 0),
+               COALESCE(
                    JSON_ARRAYAGG(
                        JSON_OBJECT(
                            'id'               VALUE prof.id,
@@ -222,26 +250,8 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
                            'trabaja_festivos' VALUE NVL(prof.trabaja_festivos, 'N'),
                            'slug'             VALUE prof.usuario,
                            'gender'           VALUE DECODE(prof.id_genero, 1, 'Masculino', 2, 'Femenino', 3, 'Otro', NULL),
-                           'rate'             VALUE (
-                               SELECT LEAST(ROUND(AVG(ep.satisfacion_medico), 1), 5) 
-                                 FROM tkr_encuesta_paciente ep,
-                                      tkr_citas             ct,
-                                      tkr_cita_usuarios     cu
-                                WHERE ep.id_cita            = ct.id
-                                  AND ct.id                 = cu.id_cita
-                                  AND cu.id_usuario_atiende = prof.id
-                                GROUP BY cu.id_usuario_atiende
-                           ),
-                           'reviews'          VALUE NVL((
-                               SELECT COUNT(1) 
-                                 FROM tkr_encuesta_paciente ep,
-                                      tkr_citas             ct,
-                                      tkr_cita_usuarios     cu
-                                WHERE ep.id_cita            = ct.id
-                                  AND ct.id                 = cu.id_cita
-                                  AND cu.id_usuario_atiende = prof.id
-                                GROUP BY cu.id_usuario_atiende
-                           ), 0),
+                           'rate'             VALUE rev.rate,
+                           'reviews'          VALUE NVL(rev.reviews, 0),
                            'specialty'        VALUE (
                                SELECT COALESCE(
                                           JSON_ARRAYAGG(
@@ -270,23 +280,12 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
                            ),
                             'days_of_service'  VALUE f_dias_servicio_profesional(
                                                      prof.id,
-                                                     COALESCE(JSON_VALUE(p_json_entrada, '$.fecha_a_partir_de'),
-                                                              JSON_VALUE(p_json_entrada, '$.fecha_inicio'),
-                                                              JSON_VALUE(p_json_entrada, '$.fecha_desde'),
-                                                              JSON_VALUE(p_json_entrada, '$.fecha_inicial'),
-                                                              JSON_VALUE(p_json_entrada, '$.fecha')),
-                                                     COALESCE(JSON_VALUE(p_json_entrada, '$.fecha_fin'),
-                                                              JSON_VALUE(p_json_entrada, '$.fecha_hasta'),
-                                                              JSON_VALUE(p_json_entrada, '$.fecha_final')),
-                                                     TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio')),
-                                                     TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento'))
+                                                     v_fecha_ini_str,
+                                                     v_fecha_fin_str,
+                                                     v_id_convenio,
+                                                     v_id_tipo_aseg_in
                                                  ),
-                           'img_url'          VALUE CASE
-                                                      WHEN f_archivo_foto(prof.id) IS NULL THEN
-                                                          pkgca_tkr_parametros.f_consulta_valor(-7) || 'logo_circulo.png'
-                                                      ELSE
-                                                          pkgca_tkr_parametros.f_consulta_valor(-7) || f_archivo_foto(prof.id)
-                                                    END,
+                           'img_url'          VALUE v_url_base || NVL(f_archivo_foto(prof.id), 'logo_circulo.png'),
                            'specialtiesIds'   VALUE pkgcn_perfil_profesional.f_ids_especialidades_usuario(prof.id),
                            'modalidades'      VALUE (
                                SELECT JSON_ARRAYAGG(m.modalidad RETURNING CLOB)
@@ -304,7 +303,8 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
                    ),
                    TO_CLOB('[]')
                )
-          INTO v_json_arr
+          INTO v_total_registros,
+               v_json_arr
           FROM (
               SELECT u.id,
                      u.usuario,
@@ -313,7 +313,8 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
                      u.apellidos,
                      u.correo_electronico,
                      u.telefono,
-                     u.trabaja_festivos
+                     u.trabaja_festivos,
+                     COUNT(1) OVER() AS total_registros
                 FROM tkr_usuarios u
                WHERE u.id_estado_usuario = 1
                  AND (
@@ -327,59 +328,93 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
                         AND h.activo = 1
                  )
                  AND (
-                     JSON_VALUE(p_json_entrada, '$.id_especialidad') IS NULL 
+                     v_id_especialidad IS NULL 
                      OR EXISTS (
                          SELECT 1 
                            FROM tkr_especialidades_usuario ue 
                           WHERE ue.id_usuario = u.id 
-                            AND ue.id_especialidad = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_especialidad'))
+                            AND ue.id_especialidad = v_id_especialidad
                      )
                  )
                  AND (
-                     JSON_VALUE(p_json_entrada, '$.id_convenio') IS NULL
+                     v_id_convenio IS NULL
                      OR EXISTS (
                          SELECT 1 
                            FROM tkr_horarios_profesional h
                           WHERE h.id_usuario = u.id
                             AND h.activo = 1
-                            AND (h.id_convenio = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio')) OR h.id_convenio IS NULL)
+                            AND (h.id_convenio IS NULL OR h.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = v_id_convenio))
                      )
                  )
                  AND (
-                     JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento') IS NULL
-                     OR EXISTS (
-                         SELECT 1 
-                           FROM tkr_horarios_profesional h
-                          WHERE h.id_usuario = u.id
-                            AND h.activo = 1
-                            AND (h.id_tipo_aseguramiento = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento')) OR h.id_tipo_aseguramiento IS NULL)
-                     )
-                 )
-                 AND (
-                     JSON_VALUE(p_json_entrada, '$.modalidad') IS NULL
+                     v_id_tipo_aseg_eff IS NULL
                      OR EXISTS (
                          SELECT 1 
                            FROM tkr_franjas_profesional f
                           WHERE f.id_usuario = u.id
                             AND f.activo = 1
-                            AND (f.modalidad = UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad'))) OR f.modalidad IS NULL)
+                            AND (f.id_tipo_aseguramiento = v_id_tipo_aseg_eff OR f.id_tipo_aseguramiento IS NULL)
+                     )
+                     OR (
+                         NOT EXISTS (
+                             SELECT 1
+                               FROM tkr_franjas_profesional f2
+                              WHERE f2.id_usuario = u.id
+                                AND f2.activo = 1
+                                AND TRUNC(NVL(f2.fecha_final, TRUNC(f_fecha_actual))) >= TRUNC(f_fecha_actual)
+                         )
+                         AND EXISTS (
+                             SELECT 1 
+                               FROM tkr_horarios_profesional h
+                              WHERE h.id_usuario = u.id
+                                AND h.activo = 1
+                                AND (h.id_tipo_aseguramiento = v_id_tipo_aseg_eff OR h.id_tipo_aseguramiento IS NULL)
+                         )
                      )
                  )
                  AND (
-                     JSON_VALUE(p_json_entrada, '$.busqueda') IS NULL
-                     OR UPPER(u.nombres || ' ' || u.apellidos) LIKE '%' || UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.busqueda'))) || '%'
-                     OR UPPER(u.correo_electronico) LIKE '%' || UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.busqueda'))) || '%'
+                     v_modalidad IS NULL
+                     OR EXISTS (
+                         SELECT 1 
+                           FROM tkr_franjas_profesional f
+                          WHERE f.id_usuario = u.id
+                            AND f.activo = 1
+                            AND (f.modalidad = v_modalidad OR f.modalidad IS NULL)
+                     )
                  )
                  AND (
-                     JSON_VALUE(p_json_entrada, '$.id_profesionales_excluir') IS NULL
-                     OR INSTR(',' || REPLACE(JSON_VALUE(p_json_entrada, '$.id_profesionales_excluir'), ' ', '') || ',', ',' || TO_CHAR(u.id) || ',') = 0
+                     v_busqueda_like IS NULL
+                     OR UPPER(u.nombres || ' ' || u.apellidos) LIKE v_busqueda_like
+                     OR UPPER(u.correo_electronico) LIKE v_busqueda_like
+                 )
+                 AND (
+                     v_excluir_csv IS NULL
+                     OR INSTR(v_excluir_csv, ',' || TO_CHAR(u.id) || ',') = 0
+                 )
+                 AND (
+                     v_id_profesional IS NULL
+                     OR u.id = v_id_profesional
                  )
                 ORDER BY CASE WHEN v_devolver_uno = 'S' THEN DBMS_RANDOM.VALUE ELSE 0 END,
                          u.nombres ASC,
                          u.apellidos ASC
               OFFSET v_offset ROWS
                FETCH NEXT v_limite ROWS ONLY
-          ) prof;
+          ) prof,
+          (
+              SELECT cu.id_usuario_atiende,
+                     LEAST(ROUND(AVG(ep.satisfacion_medico), 1), 5) AS rate,
+                     COUNT(1) AS reviews
+                FROM tkr_encuesta_paciente ep,
+                     tkr_citas             ct,
+                     tkr_cita_usuarios     cu
+               WHERE ep.id_cita = ct.id
+                 AND ct.id      = cu.id_cita
+               GROUP BY cu.id_usuario_atiende
+          ) rev
+         WHERE rev.id_usuario_atiende(+) = prof.id;
+
+        v_total_paginas := CEIL(v_total_registros / v_limite);
 
         SELECT JSON_OBJECT(
                    'codigo'           VALUE 0,
@@ -400,37 +435,123 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
     FUNCTION f_consultar_turnos (
         p_json_entrada IN CLOB
     ) RETURN SYS_REFCURSOR IS
-        v_cursor SYS_REFCURSOR;
+        v_cursor           SYS_REFCURSOR;
+        v_id_usuario       NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'));
+        v_dia_semana       VARCHAR2(10) := JSON_VALUE(p_json_entrada, '$.dia_semana');
+        v_fecha_str        VARCHAR2(20) := JSON_VALUE(p_json_entrada, '$.fecha');
+        v_fecha            DATE;
+        v_id_convenio      NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio'));
+        v_id_tipo_aseg_in  NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento'));
+        v_id_tipo_aseg_eff NUMBER;
+        v_modalidad        VARCHAR2(20) := UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad')));
     BEGIN
+        IF v_fecha_str IS NOT NULL THEN
+            BEGIN
+                IF INSTR(v_fecha_str, '/') > 0 THEN
+                    v_fecha := TRUNC(TO_DATE(SUBSTR(v_fecha_str, 1, 10), 'DD/MM/YYYY'));
+                ELSE
+                    v_fecha := TRUNC(TO_DATE(SUBSTR(v_fecha_str, 1, 10), 'YYYY-MM-DD'));
+                END IF;
+            EXCEPTION
+                WHEN OTHERS THEN
+                    v_fecha := NULL;
+            END;
+        END IF;
+
+        v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
+        IF v_id_convenio IS NOT NULL THEN
+            BEGIN
+                SELECT e.id_tipo_aseguramiento
+                  INTO v_id_tipo_aseg_eff
+                  FROM tkr_entidades e
+                 WHERE e.id = v_id_convenio
+                   AND ROWNUM = 1;
+            EXCEPTION
+                WHEN NO_DATA_FOUND THEN
+                    v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
+            END;
+            v_id_tipo_aseg_eff := COALESCE(v_id_tipo_aseg_eff, v_id_tipo_aseg_in);
+        END IF;
+
         OPEN v_cursor FOR
-            SELECT h.id,
-                   h.hora_desde,
-                   h.hora_hasta,
-                   h.id_convenio,
-                   h.id_tipo_aseguramiento,
-                   h.fecha_inicial,
-                   h.fecha_final
-              FROM tkr_horarios_profesional h
-             WHERE h.id_usuario = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'))
-               AND h.dia_semana = JSON_VALUE(p_json_entrada, '$.dia_semana')
-               AND h.activo = 1
-               AND (
-                   JSON_VALUE(p_json_entrada, '$.id_convenio') IS NULL 
-                   OR h.id_convenio = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio')) 
-                   OR h.id_convenio IS NULL
-               )
-               AND (
-                   JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento') IS NULL 
-                   OR h.id_tipo_aseguramiento = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento')) 
-                   OR h.id_tipo_aseguramiento IS NULL
-               )
+            SELECT turnos.id,
+                   turnos.hora_desde,
+                   turnos.hora_hasta,
+                   turnos.id_convenio,
+                   turnos.id_tipo_aseguramiento,
+                   turnos.fecha_inicial,
+                   turnos.fecha_final
+              FROM (
+                  SELECT f.id,
+                         f.hora_desde,
+                         f.hora_hasta,
+                         f.id_convenio,
+                         f.id_tipo_aseguramiento,
+                         f.fecha_inicial,
+                         f.fecha_final
+                    FROM tkr_franjas_profesional f
+                   WHERE f.id_usuario = v_id_usuario
+                     AND f.dia_semana = v_dia_semana
+                     AND f.activo = 1
+                     AND (
+                         v_id_convenio IS NULL 
+                         OR f.id_convenio IS NULL
+                         OR f.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = v_id_convenio)
+                     )
+                     AND (
+                         v_id_tipo_aseg_eff IS NULL 
+                         OR f.id_tipo_aseguramiento = v_id_tipo_aseg_eff
+                         OR f.id_tipo_aseguramiento IS NULL
+                     )
+                     AND (
+                         v_modalidad IS NULL 
+                         OR f.modalidad = v_modalidad 
+                         OR f.modalidad IS NULL
+                     )
+                  UNION ALL
+                  SELECT h.id,
+                         h.hora_desde,
+                         h.hora_hasta,
+                         h.id_convenio,
+                         h.id_tipo_aseguramiento,
+                         h.fecha_inicial,
+                         h.fecha_final
+                    FROM tkr_horarios_profesional h
+                   WHERE h.id_usuario = v_id_usuario
+                     AND h.dia_semana = v_dia_semana
+                     AND h.activo = 1
+                     AND (
+                         v_id_convenio IS NULL 
+                         OR h.id_convenio IS NULL
+                         OR h.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = v_id_convenio)
+                     )
+                     AND (
+                         v_id_tipo_aseg_eff IS NULL 
+                         OR h.id_tipo_aseguramiento = v_id_tipo_aseg_eff
+                         OR h.id_tipo_aseguramiento IS NULL
+                     )
+                     AND NOT EXISTS (
+                         SELECT 1 
+                           FROM tkr_franjas_profesional f3 
+                          WHERE f3.id_usuario = h.id_usuario 
+                            AND f3.dia_semana = h.dia_semana
+                            AND f3.activo = 1
+                            AND (
+                                v_fecha IS NULL
+                                OR (
+                                    TRUNC(NVL(f3.fecha_inicial, v_fecha)) <= v_fecha
+                                    AND TRUNC(NVL(f3.fecha_final, v_fecha)) >= v_fecha
+                                )
+                            )
+                     )
+              ) turnos
              ORDER BY CASE 
-                        WHEN JSON_VALUE(p_json_entrada, '$.id_convenio') IS NOT NULL 
-                             AND h.id_convenio = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio')) 
+                        WHEN v_id_convenio IS NOT NULL 
+                             AND turnos.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = v_id_convenio)
                         THEN 1 
                         ELSE 2 
                       END,
-                      h.hora_desde ASC;
+                      turnos.hora_desde ASC;
 
         RETURN v_cursor;
     END f_consultar_turnos;
@@ -463,8 +584,9 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
         SELECT COALESCE(
                    JSON_ARRAYAGG(
                        JSON_OBJECT(
-                           'id'     VALUE c.id,
-                           'nombre' VALUE c.nombre_convenio
+                           'id'              VALUE c.id,
+                           'id_entidad_hijo' VALUE c.id_entidad_hijo,
+                           'nombre'          VALUE c.nombre_convenio
                        )
                        ORDER BY c.nombre_convenio ASC
                        RETURNING CLOB
@@ -611,5 +733,397 @@ CREATE OR REPLACE PACKAGE BODY pkgcn_directorio_profesionales AS
             p_json_salida := TO_CLOB('{}');
     END p_consultar_detalle_profesional;
 
+    -- 6. Consultar franjas horarias del profesional (con convenio y tipo de aseguramiento) para cálculo de capacidades
+    FUNCTION f_consultar_franjas_capacidad (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR IS
+        v_cursor SYS_REFCURSOR;
+    BEGIN
+        OPEN v_cursor FOR
+            SELECT turnos.id,
+                   turnos.hora_desde,
+                   turnos.hora_hasta,
+                   turnos.id_convenio,
+                   c.nombre_convenio,
+                   turnos.id_tipo_aseguramiento,
+                   NVL(ta.tipo_aseguramiento, CASE WHEN turnos.id_tipo_aseguramiento = 2 THEN 'Obligatorio' ELSE 'Voluntario' END) AS tipo_aseguramiento,
+                   turnos.fecha_inicial,
+                   turnos.fecha_final
+              FROM (
+                  SELECT f.id,
+                         f.hora_desde,
+                         f.hora_hasta,
+                         f.id_convenio,
+                         f.id_tipo_aseguramiento,
+                         f.fecha_inicial,
+                         f.fecha_final
+                    FROM tkr_franjas_profesional f
+                   WHERE f.id_usuario = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'))
+                     AND f.dia_semana = JSON_VALUE(p_json_entrada, '$.dia_semana')
+                     AND f.activo = 1
+                     AND (
+                         JSON_VALUE(p_json_entrada, '$.modalidad') IS NULL
+                         OR f.modalidad = UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad')))
+                         OR f.modalidad IS NULL
+                     )
+                     AND EXISTS (
+                         SELECT 1
+                           FROM tkr_franjas_profesional f2
+                          WHERE f2.id_usuario = f.id_usuario
+                            AND f2.activo = 1
+                     )
+                  UNION ALL
+                  SELECT h.id,
+                         h.hora_desde,
+                         h.hora_hasta,
+                         h.id_convenio,
+                         h.id_tipo_aseguramiento,
+                         h.fecha_inicial,
+                         h.fecha_final
+                    FROM tkr_horarios_profesional h
+                   WHERE h.id_usuario = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'))
+                     AND h.dia_semana = JSON_VALUE(p_json_entrada, '$.dia_semana')
+                     AND h.activo = 1
+                     AND NOT EXISTS (
+                         SELECT 1
+                           FROM tkr_franjas_profesional f3
+                          WHERE f3.id_usuario = h.id_usuario
+                            AND f3.activo = 1
+                     )
+              ) turnos,
+              tkr_convenios           c,
+              tkr_tipos_aseguramiento ta
+             WHERE c.id(+)  = turnos.id_convenio
+               AND ta.id(+) = turnos.id_tipo_aseguramiento
+             ORDER BY turnos.hora_desde ASC;
+
+        RETURN v_cursor;
+    END f_consultar_franjas_capacidad;
+    
+    -- 7. Consultar profesionales activos de una especialidad para cálculo de capacidades
+    FUNCTION f_consultar_prof_x_especialidad (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR IS
+        v_cursor SYS_REFCURSOR;
+    BEGIN
+        OPEN v_cursor FOR
+            SELECT DISTINCT u.id AS id_usuario,
+                   e.nombre_especialidad
+              FROM tkr_usuarios               u,
+                   tkr_especialidades_usuario eu,
+                   tkr_especialidades         e
+             WHERE eu.id_usuario      = u.id
+               AND e.id               = eu.id_especialidad
+               AND eu.id_especialidad = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_especialidad'))
+               AND u.id_estado_usuario = 1
+               AND (
+                   u.id_rol = 4
+                   OR EXISTS (SELECT 1 FROM tkr_roles_usuario ru WHERE ru.id_usuario = u.id AND ru.id_rol = 4)
+               )
+               AND (
+                   EXISTS (SELECT 1 FROM tkr_franjas_profesional f WHERE f.id_usuario = u.id AND f.activo = 1)
+                   OR EXISTS (SELECT 1 FROM tkr_horarios_profesional h WHERE h.id_usuario = u.id AND h.activo = 1)
+               )
+             ORDER BY u.id ASC;
+
+        RETURN v_cursor;
+    END f_consultar_prof_x_especialidad;
+
+    -- 8. Consultar únicamente los IDs candidatos de profesionales habilitados (modo ligero para selección aleatoria)
+    FUNCTION f_consultar_ids_candidatos (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR IS
+        v_cursor           SYS_REFCURSOR;
+        v_id_especialidad  NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_especialidad'));
+        v_id_convenio      NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio'));
+        v_id_tipo_aseg_in  NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento'));
+        v_id_tipo_aseg_eff NUMBER;
+        v_modalidad        VARCHAR2(20) := UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad')));
+        v_busqueda         VARCHAR2(200) := UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.busqueda')));
+        v_busqueda_like    VARCHAR2(210);
+        v_excluir          VARCHAR2(4000) := REPLACE(JSON_VALUE(p_json_entrada, '$.id_profesionales_excluir'), ' ', '');
+        v_excluir_csv      VARCHAR2(4010);
+        v_id_profesional   NUMBER := TO_NUMBER(COALESCE(JSON_VALUE(p_json_entrada, '$.id_profesional'), JSON_VALUE(p_json_entrada, '$.id_usuario')));
+    BEGIN
+        IF v_busqueda IS NOT NULL THEN
+            v_busqueda_like := '%' || v_busqueda || '%';
+        END IF;
+        IF v_excluir IS NOT NULL THEN
+            v_excluir_csv := ',' || v_excluir || ',';
+        END IF;
+
+        v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
+        IF v_id_convenio IS NOT NULL THEN
+            BEGIN
+                SELECT e.id_tipo_aseguramiento
+                  INTO v_id_tipo_aseg_eff
+                  FROM tkr_entidades e
+                 WHERE e.id = v_id_convenio
+                   AND ROWNUM = 1;
+            EXCEPTION
+                WHEN NO_DATA_FOUND THEN
+                    v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
+            END;
+            v_id_tipo_aseg_eff := COALESCE(v_id_tipo_aseg_eff, v_id_tipo_aseg_in);
+        END IF;
+
+        OPEN v_cursor FOR
+            SELECT u.id
+              FROM tkr_usuarios u
+             WHERE u.id_estado_usuario = 1
+               AND (
+                   u.id_rol = 4
+                   OR EXISTS (SELECT 1 FROM tkr_roles_usuario ru WHERE ru.id_usuario = u.id AND ru.id_rol = 4)
+               )
+               AND EXISTS (
+                   SELECT 1
+                     FROM tkr_horarios_profesional h
+                    WHERE h.id_usuario = u.id
+                      AND h.activo = 1
+               )
+               AND (
+                   v_id_especialidad IS NULL
+                   OR EXISTS (
+                       SELECT 1
+                         FROM tkr_especialidades_usuario ue
+                        WHERE ue.id_usuario = u.id
+                          AND ue.id_especialidad = v_id_especialidad
+                   )
+               )
+               AND (
+                   v_id_convenio IS NULL
+                   OR EXISTS (
+                       SELECT 1
+                         FROM tkr_horarios_profesional h
+                        WHERE h.id_usuario = u.id
+                          AND h.activo = 1
+                          AND (h.id_convenio IS NULL OR h.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = v_id_convenio))
+                   )
+               )
+               AND (
+                   v_id_tipo_aseg_eff IS NULL
+                   OR EXISTS (
+                       SELECT 1
+                         FROM tkr_franjas_profesional f
+                        WHERE f.id_usuario = u.id
+                          AND f.activo = 1
+                          AND (f.id_tipo_aseguramiento = v_id_tipo_aseg_eff OR f.id_tipo_aseguramiento IS NULL)
+                   )
+                   OR (
+                       NOT EXISTS (
+                           SELECT 1
+                             FROM tkr_franjas_profesional f2
+                            WHERE f2.id_usuario = u.id
+                              AND f2.activo = 1
+                              AND TRUNC(NVL(f2.fecha_final, TRUNC(f_fecha_actual))) >= TRUNC(f_fecha_actual)
+                       )
+                       AND EXISTS (
+                           SELECT 1
+                             FROM tkr_horarios_profesional h
+                            WHERE h.id_usuario = u.id
+                              AND h.activo = 1
+                              AND (h.id_tipo_aseguramiento = v_id_tipo_aseg_eff OR h.id_tipo_aseguramiento IS NULL)
+                       )
+                   )
+               )
+               AND (
+                   v_modalidad IS NULL
+                   OR EXISTS (
+                       SELECT 1
+                         FROM tkr_franjas_profesional f
+                        WHERE f.id_usuario = u.id
+                          AND f.activo = 1
+                          AND (f.modalidad = v_modalidad OR f.modalidad IS NULL)
+                   )
+               )
+               AND (
+                   v_busqueda_like IS NULL
+                   OR UPPER(u.nombres || ' ' || u.apellidos) LIKE v_busqueda_like
+                   OR UPPER(u.correo_electronico) LIKE v_busqueda_like
+               )
+               AND (
+                   v_excluir_csv IS NULL
+                   OR INSTR(v_excluir_csv, ',' || TO_CHAR(u.id) || ',') = 0
+               )
+               AND (
+                   v_id_profesional IS NULL
+                   OR u.id = v_id_profesional
+               );
+
+        RETURN v_cursor;
+    END f_consultar_ids_candidatos;
+
+    -- 9. Consultar todos los turnos activos de un profesional (todos los días de la semana) para evaluación en rango
+    FUNCTION f_consultar_turnos_rango (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR IS
+        v_cursor           SYS_REFCURSOR;
+        v_id_usuario       NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'));
+        v_id_convenio      NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio'));
+        v_id_tipo_aseg_in  NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento'));
+        v_id_tipo_aseg_eff NUMBER;
+        v_modalidad        VARCHAR2(20) := UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad')));
+    BEGIN
+        v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
+        IF v_id_convenio IS NOT NULL THEN
+            BEGIN
+                SELECT e.id_tipo_aseguramiento
+                  INTO v_id_tipo_aseg_eff
+                  FROM tkr_entidades e
+                 WHERE e.id = v_id_convenio
+                   AND ROWNUM = 1;
+            EXCEPTION
+                WHEN NO_DATA_FOUND THEN
+                    v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
+            END;
+            v_id_tipo_aseg_eff := COALESCE(v_id_tipo_aseg_eff, v_id_tipo_aseg_in);
+        END IF;
+
+        OPEN v_cursor FOR
+            SELECT turnos.origen,
+                   turnos.dia_semana,
+                   turnos.id,
+                   turnos.hora_desde,
+                   turnos.hora_hasta,
+                   turnos.id_convenio,
+                   turnos.id_tipo_aseguramiento,
+                   turnos.fecha_inicial,
+                   turnos.fecha_final
+              FROM (
+                  SELECT 'F' AS origen,
+                         f.dia_semana,
+                         f.id,
+                         f.hora_desde,
+                         f.hora_hasta,
+                         f.id_convenio,
+                         f.id_tipo_aseguramiento,
+                         f.fecha_inicial,
+                         f.fecha_final
+                    FROM tkr_franjas_profesional f
+                   WHERE f.id_usuario = v_id_usuario
+                     AND f.activo = 1
+                     AND (
+                         v_id_convenio IS NULL
+                         OR f.id_convenio IS NULL
+                         OR f.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = v_id_convenio)
+                     )
+                     AND (
+                         v_id_tipo_aseg_eff IS NULL
+                         OR f.id_tipo_aseguramiento = v_id_tipo_aseg_eff
+                         OR f.id_tipo_aseguramiento IS NULL
+                     )
+                     AND (
+                         v_modalidad IS NULL
+                         OR f.modalidad = v_modalidad
+                         OR f.modalidad IS NULL
+                     )
+                  UNION ALL
+                  SELECT 'H' AS origen,
+                         h.dia_semana,
+                         h.id,
+                         h.hora_desde,
+                         h.hora_hasta,
+                         h.id_convenio,
+                         h.id_tipo_aseguramiento,
+                         h.fecha_inicial,
+                         h.fecha_final
+                    FROM tkr_horarios_profesional h
+                   WHERE h.id_usuario = v_id_usuario
+                     AND h.activo = 1
+                     AND (
+                         v_id_convenio IS NULL
+                         OR h.id_convenio IS NULL
+                         OR h.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = v_id_convenio)
+                     )
+                     AND (
+                         v_id_tipo_aseg_eff IS NULL
+                         OR h.id_tipo_aseguramiento = v_id_tipo_aseg_eff
+                         OR h.id_tipo_aseguramiento IS NULL
+                     )
+              ) turnos
+             ORDER BY turnos.origen,
+                      turnos.dia_semana,
+                      CASE
+                        WHEN v_id_convenio IS NOT NULL
+                             AND turnos.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = v_id_convenio)
+                        THEN 1
+                        ELSE 2
+                      END,
+                      turnos.hora_desde ASC;
+
+        RETURN v_cursor;
+    END f_consultar_turnos_rango;
+
+    -- 10. Consultar bitmaps ocupados de un profesional en un rango de fechas
+    FUNCTION f_consultar_bitmaps_rango (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR IS
+        v_cursor           SYS_REFCURSOR;
+        v_id_usuario       NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'));
+        v_fecha_ini        DATE := TRUNC(TO_DATE(SUBSTR(JSON_VALUE(p_json_entrada, '$.fecha_inicio'), 1, 10), 'YYYY-MM-DD'));
+        v_fecha_fin        DATE := TRUNC(TO_DATE(SUBSTR(JSON_VALUE(p_json_entrada, '$.fecha_fin'), 1, 10), 'YYYY-MM-DD'));
+        v_id_convenio      NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio'));
+        v_id_tipo_aseg_in  NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento'));
+        v_id_tipo_aseg_eff NUMBER;
+        v_modalidad        VARCHAR2(20) := UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad')));
+    BEGIN
+        v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
+        IF v_id_convenio IS NOT NULL THEN
+            BEGIN
+                SELECT e.id_tipo_aseguramiento
+                  INTO v_id_tipo_aseg_eff
+                  FROM tkr_entidades e
+                 WHERE e.id = v_id_convenio
+                   AND ROWNUM = 1;
+            EXCEPTION
+                WHEN NO_DATA_FOUND THEN
+                    v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
+            END;
+            v_id_tipo_aseg_eff := COALESCE(v_id_tipo_aseg_eff, v_id_tipo_aseg_in);
+        END IF;
+
+        OPEN v_cursor FOR
+            SELECT TO_CHAR(b.fecha, 'YYYY-MM-DD') AS fecha_str,
+                   b.bitmap_ocupado
+              FROM tkr_disponibilidad_bitmap b
+             WHERE b.id_usuario = v_id_usuario
+               AND b.fecha >= v_fecha_ini
+               AND b.fecha <  v_fecha_fin + 1
+               AND (
+                   v_id_convenio IS NULL
+                   OR b.id_convenio IS NULL
+                   OR b.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = v_id_convenio)
+               )
+               AND (
+                   v_id_tipo_aseg_eff IS NULL
+                   OR b.id_tipo_aseguramiento = v_id_tipo_aseg_eff
+               )
+               AND (
+                   v_modalidad IS NULL
+                   OR b.modalidad = v_modalidad
+               );
+
+        RETURN v_cursor;
+    END f_consultar_bitmaps_rango;
+
+    -- 11. Consultar ausencias programadas de un profesional que se solapan con un rango de fechas
+    FUNCTION f_consultar_ausencias_rango (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR IS
+        v_cursor     SYS_REFCURSOR;
+        v_id_usuario NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'));
+        v_fecha_ini  DATE := TRUNC(TO_DATE(SUBSTR(JSON_VALUE(p_json_entrada, '$.fecha_inicio'), 1, 10), 'YYYY-MM-DD'));
+        v_fecha_fin  DATE := TRUNC(TO_DATE(SUBSTR(JSON_VALUE(p_json_entrada, '$.fecha_fin'), 1, 10), 'YYYY-MM-DD'));
+    BEGIN
+        OPEN v_cursor FOR
+            SELECT TRUNC(a.fecha_inicial) AS fecha_inicial,
+                   TRUNC(a.fecha_final)   AS fecha_final
+              FROM tkr_ausencias_profesional a
+             WHERE a.id_usuario = v_id_usuario
+               AND a.fecha_inicial <  v_fecha_fin + 1
+               AND a.fecha_final   >= v_fecha_ini;
+
+        RETURN v_cursor;
+    END f_consultar_ausencias_rango;
 END pkgcn_directorio_profesionales;
 /

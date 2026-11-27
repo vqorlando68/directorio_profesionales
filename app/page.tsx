@@ -100,7 +100,7 @@ interface Profesional {
 
 interface FiltrosCatalogo {
   especialidades: { id: number; nombre: string }[];
-  convenios: { id: number; nombre: string }[];
+  convenios: { id: number; id_entidad_hijo?: number | null; nombre: string }[];
   tipos_aseguramiento: { id: number; nombre: string }[];
   modalidades: { codigo: string; nombre: string }[];
 }
@@ -144,6 +144,34 @@ function formatearFechaLocal(fecha: Date): string {
   const m = String(fecha.getMonth() + 1).padStart(2, '0');
   const d = String(fecha.getDate()).padStart(2, '0');
   return `${y}-${m}-${d}`;
+}
+
+// Obtiene fecha (YYYY-MM-DD) y hora (HH:mm) actuales en Bogotá, Colombia (equivalente a f_fecha_actual)
+function obtenerFechaHoraBogota(): { fecha: string; hora: string } {
+  const partes = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Bogota',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(new Date());
+
+  const get = (type: string) => partes.find((p) => p.type === type)?.value || '00';
+  const hh = get('hour') === '24' ? '00' : get('hour');
+  return {
+    fecha: `${get('year')}-${get('month')}-${get('day')}`,
+    hora: `${hh}:${get('minute')}`
+  };
+}
+
+// Filtra los intervalos para mostrar solo horarios superiores a la hora actual de Bogotá
+function filtrarSlotsPosterioresBogota(fecha: string, slots: SlotItem[]): SlotItem[] {
+  const { fecha: hoyBogota, hora: horaBogota } = obtenerFechaHoraBogota();
+  if (fecha < hoyBogota) return [];
+  if (fecha > hoyBogota) return slots;
+  return slots.filter((s) => (s.hora_inicio || '').slice(0, 5) > horaBogota);
 }
 
 function getFechaManana(): string {
@@ -408,12 +436,13 @@ export default function DirectorioPage() {
         const data = await res.json();
 
         if (data && data.codigo === 0) {
+          const slotsFiltrados = filtrarSlotsPosterioresBogota(fecha, data.slots || []);
           setSlotsData({
-            slots: data.slots || [],
+            slots: slotsFiltrados,
             tipo_horario_aplica: data.tipo_horario_aplica || 'NINGUNO',
             duracion_cita_min: data.duracion_cita_min || 20,
-            mensaje: data.mensaje || '',
-            disponible: data.disponible !== undefined ? data.disponible : 1
+            mensaje: slotsFiltrados.length > 0 ? (data.mensaje || '') : 'Sin disponibilidad posterior a la hora actual de Bogotá',
+            disponible: slotsFiltrados.length > 0 ? (data.disponible !== undefined ? data.disponible : 1) : 0
           });
         } else {
           setSlotsData({
@@ -474,10 +503,7 @@ export default function DirectorioPage() {
       const data = await res.json();
 
       if (data && data.codigo === 0) {
-        const totalSlots = data.total_slots_rango || 0;
-        setTotalSlotsRangoModal(totalSlots);
-
-        // Construir mapa indexado por fecha con todos los intervalos en memoria
+        // Construir mapa indexado por fecha filtrando solo horarios superiores a la hora actual de Bogotá
         const mapaSlots: Record<string, {
           slots: SlotItem[];
           tipo_horario_aplica: string;
@@ -486,23 +512,32 @@ export default function DirectorioPage() {
           disponible?: number;
         }> = {};
 
+        let totalSlots = 0;
+        const diasConSlots: any[] = [];
+
         (data.dias_disponibles || []).forEach((d: any) => {
-          mapaSlots[d.fecha] = {
-            slots: d.slots || [],
-            tipo_horario_aplica: d.tipo_horario_aplica || 'NINGUNO',
-            duracion_cita_min: d.duracion_cita_min || 20,
-            mensaje: d.mensaje || '',
-            disponible: d.disponible !== undefined ? d.disponible : 1
-          };
+          const slotsFiltrados = filtrarSlotsPosterioresBogota(d.fecha, d.slots || []);
+          if (slotsFiltrados.length > 0) {
+            totalSlots += slotsFiltrados.length;
+            diasConSlots.push(d);
+            mapaSlots[d.fecha] = {
+              slots: slotsFiltrados,
+              tipo_horario_aplica: d.tipo_horario_aplica || 'NINGUNO',
+              duracion_cita_min: d.duracion_cita_min || 20,
+              mensaje: d.mensaje || '',
+              disponible: d.disponible !== undefined ? d.disponible : 1
+            };
+          }
         });
 
+        setTotalSlotsRangoModal(totalSlots);
         setDiasMapModal(mapaSlots);
 
         // Mapear días con turnos disponibles a formato DiaRangoItem
         const nombresDias = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
         const nombresMeses = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
 
-        const diasValidos: DiaRangoItem[] = (data.dias_disponibles || []).map((d: any) => {
+        const diasValidos: DiaRangoItem[] = diasConSlots.map((d: any) => {
           const [yy, mm, dd] = d.fecha.split('-').map(Number);
           const fObj = new Date(yy, mm - 1, dd);
           return {
@@ -1450,7 +1485,7 @@ END;
               >
                 <option value="">Todos los convenios (General)</option>
                 {catalogos.convenios.map((conv) => (
-                  <option key={conv.id} value={conv.id}>
+                  <option key={conv.id} value={conv.id_entidad_hijo ?? conv.id}>
                     {conv.nombre}
                   </option>
                 ))}

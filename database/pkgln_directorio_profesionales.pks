@@ -76,5 +76,21 @@ CREATE OR REPLACE PACKAGE pkgln_directorio_profesionales AS
         p_json_salida  OUT CLOB
     );
 
+    -- 10. Calcular capacidades de atención de un profesional en un rango de fechas según franjas horarias
+    FUNCTION f_consultar_capacidades_profesional (
+        p_json_entrada IN CLOB
+    ) RETURN CLOB;
+
+    -- 11. Calcular capacidades consolidadas de atención de una especialidad en un rango de fechas
+    FUNCTION f_consultar_capacidades_especialidad (
+        p_json_entrada IN CLOB
+    ) RETURN CLOB;
+
+    -- 12. Consultar los rangos horarios (hora_desde, hora_hasta) de tkr_horarios_profesional aplicables a un día
+    PROCEDURE p_consultar_rangos_horario_dia (
+        p_json_entrada IN  CLOB,
+        p_json_salida  OUT CLOB
+    );
+
 END pkgln_directorio_profesionales;
 /

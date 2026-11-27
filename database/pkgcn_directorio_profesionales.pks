@@ -49,6 +49,35 @@ CREATE OR REPLACE PACKAGE pkgcn_directorio_profesionales AS
         p_id_convenio  IN NUMBER DEFAULT NULL,
         p_id_aseg      IN NUMBER DEFAULT NULL
     ) RETURN VARCHAR2;
+    
+    -- 6. Consultar franjas horarias del profesional (con convenio y tipo de aseguramiento) para cálculo de capacidades
+    FUNCTION f_consultar_franjas_capacidad (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR;
+    
+    -- 7. Consultar profesionales activos de una especialidad para cálculo de capacidades
+    FUNCTION f_consultar_prof_x_especialidad (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR;
 
+    -- 8. Consultar únicamente los IDs candidatos de profesionales habilitados (modo ligero para selección aleatoria)
+    FUNCTION f_consultar_ids_candidatos (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR;
+
+    -- 9. Consultar todos los turnos activos de un profesional (todos los días de la semana) para evaluación en rango
+    FUNCTION f_consultar_turnos_rango (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR;
+
+    -- 10. Consultar bitmaps ocupados de un profesional en un rango de fechas
+    FUNCTION f_consultar_bitmaps_rango (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR;
+
+    -- 11. Consultar ausencias programadas de un profesional que se solapan con un rango de fechas
+    FUNCTION f_consultar_ausencias_rango (
+        p_json_entrada IN CLOB
+    ) RETURN SYS_REFCURSOR;
 END pkgcn_directorio_profesionales;
 /

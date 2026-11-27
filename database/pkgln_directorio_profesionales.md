@@ -17,7 +17,7 @@ Orquesta la consulta paginada del directorio de profesionales de la salud habili
 - Valida los parámetros del payload JSON de entrada y establece valores predeterminados para la paginación (12 médicos por página) y fecha inicial de consulta de horarios (`fecha_a_partir_de` / `fecha_inicio`, por defecto mañana: `TRUNC(f_fecha_actual + 1)`). Si se consulta el día de hoy, los horarios y slots se calculan a partir de 3 horas después de la hora actual de Bogotá (`f_fecha_actual + 3/24`).
 - Admite el parámetro `id_profesionales_excluir` (cadena de IDs separados por coma) para omitir profesionales específicos del directorio.
 - Evalúa las reglas de auditoría y telemetría iniciando la traza si se encuentra configurada en el sistema.
-- Delega en el paquete multi-tabla `pkgcn_directorio_profesionales.p_consultar_profesionales_json` la consulta con paginación server-side. Si `p_devolver_uno = 'S'`, calcula la fecha más próxima con disponibilidad activa (slots > 0) para cada candidato mediante `f_fecha_mas_proxima_profesional`, filtra el subconjunto de profesionales que tienen disponibilidad en dicho día mínimo y selecciona uno aleatoriamente entre ellos.
+- Delega en el paquete multi-tabla `pkgcn_directorio_profesionales.p_consultar_profesionales_json` la consulta con paginación server-side en una sola pasada (`COUNT(1) OVER()`). Si `p_devolver_uno = 'S'`, obtiene únicamente los IDs candidatos mediante `f_consultar_ids_candidatos`, precarga festivos una sola vez, evalúa la fecha más próxima con corte temprano (`p_fecha_max`) en `f_fecha_mas_proxima_profesional`, selecciona 1 ganador aleatorio y construye el JSON completo solo para ese profesional.
 - Registra el cierre exitoso de la telemetría y entrega la respuesta estructurada con los metadatos de paginación y el catálogo de profesionales.
 - En caso de excepción inesperada, efectúa reversión, registra el log forense en `tkr_errores` y emite el mensaje descriptivo en el JSON de salida.
 
@@ -107,7 +107,7 @@ Endpoint expuesto para consumo de selectores horarios rápidos que requieren ún
 Endpoint expuesto para consultar los intervalos disponibles a lo largo de un rango de fechas (hasta 365 días):
 - Admite formato de fechas `YYYY-MM-DD` o `DD/MM/YYYY`.
 - Aplica reglas de mapeo de aseguramiento y modalidad.
-- Itera día por día ejecutando el motor de disponibilidad.
+- Precarga una sola vez para todo el rango los turnos (`f_consultar_turnos_rango`), ausencias (`f_consultar_ausencias_rango`), bitmaps (`f_consultar_bitmaps_rango`), festivos (`pkgca_tkr_festivos.f_consultar_festivos_pais`), indicador `trabaja_festivos` y duración de cita, calculando los intervalos día por día en memoria sin consultas N+1 ni parseo JSON intermedio.
 - Retorna un arreglo con cada fecha en formato `DD/MM/YYYY` y su lista de intervalos disponibles:
   `[{"fecha":"27/10/2026","intervalos":[{"INTERVALO":"08:20 PM"},...]},...]`.
 
@@ -298,3 +298,170 @@ Contempla dos dimensiones de desabastecimiento:
 ```
 
 
+
+
+---
+
+## Método: f_consultar_capacidades_profesional
+
+### 1. Descripción en Lenguaje Natural
+Calcula la capacidad de atención de un profesional en un rango de fechas (`fecha_inicio` a `fecha_fin`, formato `YYYY-MM-DD`) evaluando sus franjas horarias (`tkr_franjas_profesional`, con fallback a `tkr_horarios_profesional`), jerarquía de vigencias (`POR_DIA > PERSONALIZADO > BASE`), ausencias programadas, festivos y tiempos de atención configurados:
+- Valida el payload JSON de entrada (`id_profesional`/`id_usuario`, `fecha_inicio`, `fecha_fin` opcional y `modalidad` opcional por defecto `'V'`).
+- Evalúa reglas de telemetría con `uti_manejo_trazas_pkg`.
+- Obtiene las duraciones por cita para Voluntario (`1`) y Obligatorio (`2`) mediante `pkgca_tkr_tiempos_atencion.f_obtener_duracion_cita`.
+- Itera día a día en el rango descartando ausencias (`pkgca_tkr_ausencias_profesional.f_existe_ausencia`) y festivos/domingos si el profesional no los labora (`pkgca_tkr_usuarios.f_trabaja_festivos`, `pkgca_tkr_festivos.f_es_festivo`).
+- Delega la consulta de franjas en `pkgcn_directorio_profesionales.f_consultar_franjas_capacidad` y acumula:
+  - Capacidad por tipo de aseguramiento (`atenciones_franja` según configuración y `atenciones_si_fuera_todo` si toda la jornada fuera de ese tipo).
+  - Capacidad desglosada por convenio (`capacidad_por_convenio`) para las franjas con convenio asignado.
+- Retorna el resultado en JSON `CLOB` (o código negativo estructurado con log forense en `tkr_errores`, sin `RAISE_APPLICATION_ERROR`).
+
+### 2. Decisiones y Bifurcaciones Lógicas
+- **Decisión 1 [Validación de Entrada]** [Línea 2368]: Si el payload, `id_profesional` o `fecha_inicio` son nulos o con formato inválido; Salida inmediata retornando JSON con código -20001 a -20004
+- **Decisión 2 [Evaluación de Telemetría]** [Línea 2442]: Si `uti_manejo_trazas_pkg.f_debe_trazar` retorna TRUE; Inicia traza técnica con `uti_manejo_trazas_pkg.p_iniciar_traza` y vuelve al flujo principal
+- **Paso 03 [Consulta de Duraciones y Festivos]** [Línea 2465]: Obtiene duraciones por tipo de aseguramiento con `pkgca_tkr_tiempos_atencion.f_obtener_duracion_cita` y configuración de festivos con `pkgca_tkr_usuarios.f_trabaja_festivos`
+- **Paso 04 [Evaluación Diaria de Franjas y Capacidades]** [Línea 2483]: Por cada fecha del rango, verifica ausencias (`pkgca_tkr_ausencias_profesional.f_existe_ausencia`), consulta franjas (`pkgcn_directorio_profesionales.f_consultar_franjas_capacidad`), resuelve jerarquía y acumula atenciones por tipo de aseguramiento y por convenio
+- **Decisión 5 [Cierre Exitoso de Telemetría]** [Línea 2639]: Si la traza está activa; Registra cierre exitoso con `uti_manejo_trazas_pkg.p_finalizar_traza` y vuelve al flujo principal
+- **Paso 06 [Control Forense de Excepciones]** [Línea 2650]: Ante fallo imprevisto; Registra log en `tkr_errores` con `uti_ge_excepciones_pkg.p_grabar_log` y retorna JSON con código -20000
+
+### 3. Mapa de Objetos Invocados y Llamados
+| Orden | Nombre Exacto del Objeto Invocado | Capa / Familia | Tipo | Propósito de la Invocación | Condición / Momento |
+| :---: | :--- | :--- | :--- | :--- | :--- |
+| 1 | `uti_manejo_trazas_pkg.f_debe_trazar` | `uti_` | Función | Comprobar telemetría activa | Inicio de la función |
+| 2 | `pkgca_tkr_tiempos_atencion.f_obtener_duracion_cita` | `pkgca_` | Función | Obtener duración en minutos para Voluntario y Obligatorio | Antes del ciclo diario |
+| 3 | `pkgca_tkr_usuarios.f_trabaja_festivos` | `pkgca_` | Función | Verificar autorización de domingos/festivos | Antes del ciclo diario |
+| 4 | `pkgca_tkr_ausencias_profesional.f_existe_ausencia` | `pkgca_` | Función | Descartar días con ausencia médica | Por cada fecha del rango |
+| 5 | `pkgca_tkr_festivos.f_es_festivo` | `pkgca_` | Función | Validar si la fecha es festivo oficial | Por cada fecha del rango |
+| 6 | `pkgcn_directorio_profesionales.f_consultar_franjas_capacidad` | `pkgcn_` | Función | Consultar franjas horarias con convenio y aseguramiento | Por cada fecha sin ausencia |
+| 7 | `uti_ge_excepciones_pkg.p_grabar_log` | `uti_` | Procedimiento | Persistir log forense en `tkr_errores` | Bloque `WHEN OTHERS` |
+
+```json
+// JSON ENTRADA
+{
+  "id_profesional": 1688,
+  "fecha_inicio": "2026-12-01",
+  "fecha_fin": "2026-12-07",
+  "modalidad": "V"
+}
+```
+
+```json
+// JSON SALIDA
+{
+  "codigo": 0,
+  "mensaje": "Capacidades del profesional calculadas exitosamente",
+  "id_profesional": 1688,
+  "fecha_inicio": "2026-12-01",
+  "fecha_fin": "2026-12-07",
+  "modalidad": "V",
+  "dias_habiles_evaluados": 3,
+  "minutos_totales_disponibles": 660,
+  "capacidad_por_tipo_aseguramiento": [
+    {
+      "id_tipo_aseguramiento": 1,
+      "tipo_aseguramiento": "Voluntario",
+      "duracion_minutos": 20,
+      "atenciones_franja": 9,
+      "atenciones_si_fuera_todo": 33
+    },
+    {
+      "id_tipo_aseguramiento": 2,
+      "tipo_aseguramiento": "Obligatorio",
+      "duracion_minutos": 15,
+      "atenciones_franja": 32,
+      "atenciones_si_fuera_todo": 44
+    }
+  ],
+  "capacidad_por_convenio": []
+}
+```
+
+
+---
+
+## Método: f_consultar_capacidades_especialidad
+
+### 1. Descripción en Lenguaje Natural
+Calcula y consolida la capacidad de atención de todos los profesionales activos pertenecientes a una especialidad (`id_especialidad`) en un rango de fechas (`fecha_inicio` a `fecha_fin`, formato `YYYY-MM-DD`):
+- Valida el payload JSON de entrada (`id_especialidad`, `fecha_inicio`, `fecha_fin` opcional y `modalidad` opcional por defecto `'V'`).
+- Evalúa reglas de telemetría con `uti_manejo_trazas_pkg`.
+- Obtiene los profesionales activos con horarios/franjas de la especialidad mediante `pkgcn_directorio_profesionales.f_consultar_prof_x_especialidad`.
+- Por cada profesional, invoca `f_consultar_capacidades_profesional` y consolida el total de minutos disponibles, las atenciones por tipo de aseguramiento (`Voluntario` y `Obligatorio`, tanto por franja como si fuera todo de ese tipo) y el desglose por convenio (`capacidad_por_convenio`).
+- Retorna el resultado estructurado en JSON `CLOB` (o código de error negativo con log forense en `tkr_errores`, sin `RAISE_APPLICATION_ERROR`).
+
+### 2. Decisiones y Bifurcaciones Lógicas
+- **Decisión 1 [Validación de Entrada]** [Línea 2777]: Si el payload, `id_especialidad` o `fecha_inicio` son nulos o con formato inválido; Salida inmediata retornando JSON con código -20001 a -20004
+- **Decisión 2 [Evaluación de Telemetría]** [Línea 2852]: Si `uti_manejo_trazas_pkg.f_debe_trazar` retorna TRUE; Inicia traza técnica con `uti_manejo_trazas_pkg.p_iniciar_traza` y vuelve al flujo principal
+- **Paso 03 [Consulta de Profesionales por Especialidad]** [Línea 2875]: Invoca `pkgcn_directorio_profesionales.f_consultar_prof_x_especialidad` para obtener todos los profesionales activos de la especialidad
+- **Paso 04 [Consolidación de Capacidades]** [Línea 2880]: Por cada profesional invoca `f_consultar_capacidades_profesional` y suma atenciones por tipo de aseguramiento y por convenio
+- **Decisión 5 [Cierre Exitoso de Telemetría]** [Línea 2982]: Si la traza está activa; Registra cierre exitoso con `uti_manejo_trazas_pkg.p_finalizar_traza` y vuelve al flujo principal
+- **Paso 06 [Control Forense de Excepciones]** [Línea 2993]: Ante fallo imprevisto; Registra log en `tkr_errores` con `uti_ge_excepciones_pkg.p_grabar_log` y retorna JSON con código -20000
+
+### 3. Mapa de Objetos Invocados y Llamados
+| Orden | Nombre Exacto del Objeto Invocado | Capa / Familia | Tipo | Propósito de la Invocación | Condición / Momento |
+| :---: | :--- | :--- | :--- | :--- | :--- |
+| 1 | `uti_manejo_trazas_pkg.f_debe_trazar` | `uti_` | Función | Comprobar telemetría activa | Inicio de la función |
+| 2 | `pkgcn_directorio_profesionales.f_consultar_prof_x_especialidad` | `pkgcn_` | Función | Obtener profesionales activos de la especialidad | Flujo principal |
+| 3 | `pkgln_directorio_profesionales.f_consultar_capacidades_profesional` | `pkgln_` | Función | Calcular capacidad individual de cada profesional | Por cada profesional |
+| 4 | `uti_ge_excepciones_pkg.p_grabar_log` | `uti_` | Procedimiento | Persistir log forense en `tkr_errores` | Bloque `WHEN OTHERS` |
+
+```json
+// JSON ENTRADA
+{
+  "id_especialidad": 17,
+  "fecha_inicio": "2026-11-25",
+  "fecha_fin": "2026-12-01",
+  "modalidad": "V"
+}
+```
+
+```json
+// JSON SALIDA
+{
+  "codigo": 0,
+  "mensaje": "Capacidades de la especialidad calculadas exitosamente",
+  "id_especialidad": 17,
+  "nombre_especialidad": "Medicina General",
+  "total_profesionales": 10,
+  "fecha_inicio": "2026-11-25",
+  "fecha_fin": "2026-12-01",
+  "modalidad": "V",
+  "minutos_totales_disponibles": 4800,
+  "capacidad_por_tipo_aseguramiento": [
+    {
+      "id_tipo_aseguramiento": 1,
+      "tipo_aseguramiento": "Voluntario",
+      "atenciones_franja": 120,
+      "atenciones_si_fuera_todo": 240
+    },
+    {
+      "id_tipo_aseguramiento": 2,
+      "tipo_aseguramiento": "Obligatorio",
+      "atenciones_franja": 160,
+      "atenciones_si_fuera_todo": 320
+    }
+  ],
+  "capacidad_por_convenio": []
+}
+```
+
+
+---
+
+## Método: p_consultar_rangos_horario_dia
+
+### 1. Descripción en Lenguaje Natural
+Consulta los rangos horarios (`hora_desde`, `hora_hasta`) de `tkr_horarios_profesional` aplicables a un profesional en una fecha puntual (`YYYY-MM-DD`):
+- Valida `id_profesional` (o `id_usuario`) y `fecha` (`YYYY-MM-DD`, por defecto fecha actual).
+- Verifica ausencias programadas (`pkgca_tkr_ausencias_profesional.f_existe_ausencia`).
+- Obtiene los registros vigentes del día desde `pkgca_tkr_horarios_profesional.f_consultar_vigentes_dia`.
+- Resuelve la jerarquía de vigencias `POR_DIA > PERSONALIZADO > BASE` y valida festivos/domingos (`pkgca_tkr_festivos.f_es_festivo`, `pkgca_tkr_usuarios.f_trabaja_festivos`).
+- Retorna el JSON con `tipo_horario_aplica` y el arreglo `rangos`.
+
+### 2. Mapa de Objetos Invocados y Llamados
+| Orden | Nombre Exacto del Objeto Invocado | Capa / Familia | Tipo | Propósito de la Invocación | Condición / Momento |
+| :---: | :--- | :--- | :--- | :--- | :--- |
+| 1 | `pkgca_tkr_festivos.f_es_festivo` | `pkgca_` | Función | Validar si la fecha es festivo | Flujo principal |
+| 2 | `pkgca_tkr_usuarios.f_trabaja_festivos` | `pkgca_` | Función | Validar si el profesional labora en festivos/domingos | Flujo principal |
+| 3 | `pkgca_tkr_ausencias_profesional.f_existe_ausencia` | `pkgca_` | Función | Validar ausencia programada en la fecha | Flujo principal |
+| 4 | `pkgca_tkr_horarios_profesional.f_consultar_vigentes_dia` | `pkgca_` | Función | Consultar horarios vigentes del día | Si no tiene ausencia |
+| 5 | `uti_ge_excepciones_pkg.p_grabar_log` | `uti_` | Procedimiento | Registrar excepción en `tkr_errores` | Bloque `WHEN OTHERS` |

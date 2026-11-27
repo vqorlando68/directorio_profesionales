@@ -13,7 +13,7 @@ Encapsula las consultas multi-tabla con sintaxis relacional tradicional Oracle `
 Consulta el directorio de profesionales de la salud que se encuentran plenamente habilitados para atender en la plataforma, recibiendo el payload `p_json_entrada`, soportando paginación del lado del servidor y evaluando los filtros combinados directamente en el SQL mediante `JSON_VALUE`.
 
 ### 2. Información que Trae (Lectura / Consultas)
-- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (contiene `id_especialidad`, `id_convenio`, `id_tipo_aseguramiento`, `modalidad`, `busqueda`, `fecha_a_partir_de` / `fecha_inicio`, `fecha_fin`, `id_profesionales_excluir`, `pagina`, `registros_pagina`, `p_devolver_uno`).
+- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (contiene `id_profesional` / `id_usuario`, `id_especialidad`, `id_convenio`, `id_tipo_aseguramiento`, `modalidad`, `busqueda`, `fecha_a_partir_de` / `fecha_inicio`, `fecha_fin`, `id_profesionales_excluir`, `pagina`, `registros_pagina`, `p_devolver_uno`).
 - **Parámetro de Exclusión (`id_profesionales_excluir`):** Cadena con IDs de profesionales a excluir separados por coma (ej. `'101,102,105'`). En SQL se valida con `INSTR` delimitado por comas.
 - **Parámetro de Fecha para Horarios (`fecha_a_partir_de` / `fecha_inicio`):** Evalúa los días de atención activos del profesional (`days_of_service`) a partir de la fecha provista en formato `YYYY-MM-DD`. Por defecto, si se omite, se establece en mañana (`TRUNC(f_fecha_actual + 1)`). Cuando se consulta para el día de hoy, evalúa turnos disponibles después de 3 horas de la hora actual de Bogotá (`f_fecha_actual + 3/24`).
 - **Modo Aleatorio Único (`p_devolver_uno = 'S'`):** Cuando `p_devolver_uno` viene en `'S'`, ordena aleatoriamente con `DBMS_RANDOM.VALUE` y limita el resultado a 1 profesional con horario activo (`tkr_horarios_profesional.activo = 1`).
@@ -23,8 +23,8 @@ Consulta el directorio de profesionales de la salud que se encuentran plenamente
   - Rol profesional asistencial: `u.id_rol = 4` o existencia en `tkr_roles_usuario` con `id_rol = 4`.
   - Habilitación de atención: al menos una franja horaria activa en `tkr_horarios_profesional` (`activo = 1`).
   - Especialidad: `ue.id_especialidad = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_especialidad'))`.
-  - Convenio: `h.id_convenio = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio'))`.
-  - Tipo de aseguramiento: `h.id_tipo_aseguramiento = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento'))`.
+  - Convenio: `$.id_convenio` recibe `tkr_convenios.id_entidad_hijo`, resolviendo el convenio mediante `tkr_convenios.id` (`WHERE id_entidad_hijo = $.id_convenio`).
+  - Tipo de aseguramiento: se resuelve con `COALESCE` tomando primero `tkr_entidades.id_tipo_aseguramiento` (`WHERE id = $.id_convenio`) y como respaldo `$.id_tipo_aseguramiento`, evaluando prioritariamente `tkr_franjas_profesional` y como fallback `tkr_horarios_profesional`.
   - Modalidad: `f.modalidad = UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad')))`.
   - Búsqueda textual: `LIKE '%' || UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.busqueda'))) || '%'`.
 - **Datos Retornados:** Parámetro `p_json_salida` con total de registros, total de páginas, página actual y la lista de profesionales (`profesionales`) donde cada registro cuenta con la estructura estándar e idéntica de `p_consultar_detalle_profesional`: `id`, `fullName`, `trabaja_festivos`, `slug`, `gender`, `rate`, `reviews`, `specialty` (arreglo JSON nativo mediante `FORMAT JSON` con `[{ id, nombre_especialidad, tipo_especialidad }]`), `esp_subesp`, `subspecialty`, `days_of_service`, `img_url`, `specialtiesIds`, `modalidades` (arreglo JSON nativo mediante `FORMAT JSON` con `["V", "D"]`), `correo` y `telefono`.
@@ -40,14 +40,15 @@ Consulta el directorio de profesionales de la salud que se encuentran plenamente
 Ejecuta la consulta relacional multi-tabla de los turnos y franjas horarias programadas para un profesional en un día específico de la semana. Recibe `p_json_entrada IN CLOB`, evalúa los filtros con `JSON_VALUE` en la cláusula `WHERE` del cursor y aplica ordenamiento preferente por convenio. Retorna un cursor abierto (`SYS_REFCURSOR`) para ser consumido por el orquestador de negocio `pkgln_`.
 
 ### 2. Información que Trae (Lectura / Consultas)
-- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (contiene `id_usuario`, `dia_semana`, `id_convenio`, `id_tipo_aseguramiento`).
-- **Tablas Consultadas:** `tkr_horarios_profesional` (`h`).
+- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (contiene `id_usuario`, `dia_semana`, `id_convenio`, `id_tipo_aseguramiento`, `modalidad`).
+- **Tablas Consultadas:** `tkr_franjas_profesional` (`f`, fuente principal de franjas por aseguramiento y modalidad si el usuario las tiene registradas) y `tkr_horarios_profesional` (`h`, fallback si el usuario no tiene franjas).
 - **Filtros Evaluados en SQL con `JSON_VALUE`:**
-  - Identificador de usuario del profesional: `h.id_usuario = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'))`.
-  - Día canónico de la semana: `h.dia_semana = JSON_VALUE(p_json_entrada, '$.dia_semana')`.
-  - Registro de horario activo: `h.activo = 1`.
-  - Filtro opcional por convenio: `h.id_convenio = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio'))`.
-  - Filtro opcional por tipo de aseguramiento: `h.id_tipo_aseguramiento = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento'))`.
+  - Identificador de usuario del profesional: `id_usuario = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'))`.
+  - Día canónico de la semana: `dia_semana = JSON_VALUE(p_json_entrada, '$.dia_semana')`.
+  - Registro de horario o franja activo: `activo = 1`.
+  - Filtro opcional por convenio: `id_convenio = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio'))`.
+  - Filtro opcional por tipo de aseguramiento: `id_tipo_aseguramiento = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento'))`.
+  - Filtro opcional por modalidad: `modalidad = UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad')))`.
 - **Campos del Cursor:** `id`, `hora_desde`, `hora_hasta`, `id_convenio`, `id_tipo_aseguramiento`, `fecha_inicial`, `fecha_final`.
 - **Orden:** Prioridad del convenio consultado (`CASE WHEN h.id_convenio = TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio')) THEN 1 ELSE 2 END`), seguido por orden cronológico de `hora_desde`.
 
@@ -110,3 +111,99 @@ Calcula y concatena ordenadamente los días canónicos de la semana (`'LU', 'MA'
 
 ### 3. Información que Modifica (Escritura / DML)
 - No realiza operaciones DML (función determinística de solo lectura relacional).
+
+
+---
+
+## Método: f_consultar_franjas_capacidad
+
+### 1. Descripción Funcional en Lenguaje Natural
+Consulta las franjas horarias activas de un profesional para un día de la semana (y modalidad opcional) cruzando con `tkr_convenios` y `tkr_tipos_aseguramiento` mediante uniones tradicionales `(+)`. Prioriza `tkr_franjas_profesional` y usa `tkr_horarios_profesional` como fallback si el profesional no tiene franjas activas.
+
+### 2. Información que Trae (Lectura / Consultas)
+- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (`id_usuario`, `dia_semana`, `modalidad`).
+- **Tablas Consultadas:** `tkr_franjas_profesional`, `tkr_horarios_profesional`, `tkr_convenios`, `tkr_tipos_aseguramiento`.
+- **Campos del Cursor (`SYS_REFCURSOR`):** `id`, `hora_desde`, `hora_hasta`, `id_convenio`, `nombre_convenio`, `id_tipo_aseguramiento`, `tipo_aseguramiento`, `fecha_inicial`, `fecha_final`.
+
+### 3. Información que Modifica (Escritura / DML)
+- No realiza operaciones DML (función de solo lectura).
+
+
+---
+
+## Método: f_consultar_prof_x_especialidad
+
+### 1. Descripción Funcional en Lenguaje Natural
+Consulta los profesionales activos con rol asistencial y franjas u horarios activos asociados a una especialidad específica (`id_especialidad`).
+
+### 2. Información que Trae (Lectura / Consultas)
+- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (`id_especialidad`).
+- **Tablas Consultadas:** `tkr_usuarios`, `tkr_especialidades_usuario`, `tkr_especialidades`, `tkr_roles_usuario`, `tkr_franjas_profesional`, `tkr_horarios_profesional`.
+- **Campos del Cursor (`SYS_REFCURSOR`):** `id_usuario`, `nombre_especialidad`.
+
+### 3. Información que Modifica (Escritura / DML)
+- No realiza operaciones DML (función de solo lectura).
+
+
+---
+
+## Método: f_consultar_ids_candidatos
+
+### 1. Descripción Funcional en Lenguaje Natural
+Consulta ligera que retorna únicamente los identificadores (`u.id`) de los profesionales habilitados que cumplen los filtros del payload JSON, sin calcular fotografías, reseñas, especialidades ni días de servicio. Utilizada por `pkgln_directorio_profesionales` en modo aleatorio (`p_devolver_uno = 'S'`).
+
+### 2. Información que Trae (Lectura / Consultas)
+- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (mismos filtros de `p_consultar_profesionales_json`).
+- **Tablas Consultadas:** `tkr_usuarios`, `tkr_roles_usuario`, `tkr_horarios_profesional`, `tkr_especialidades_usuario`, `tkr_franjas_profesional`, `tkr_convenios`, `tkr_entidades`.
+- **Campos del Cursor (`SYS_REFCURSOR`):** `id`.
+
+### 3. Información que Modifica (Escritura / DML)
+- No realiza operaciones DML (función de solo lectura).
+
+
+---
+
+## Método: f_consultar_turnos_rango
+
+### 1. Descripción Funcional en Lenguaje Natural
+Consulta todos los turnos activos de un profesional para todos los días de la semana en una sola ejecución, retornando tanto `tkr_franjas_profesional` (`origen = 'F'`) como `tkr_horarios_profesional` (`origen = 'H'`) para que el orquestador aplique franja cuando exista una vigente para el día evaluado y haga fallback a horario cuando no exista franja vigente.
+
+### 2. Información que Trae (Lectura / Consultas)
+- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (`id_usuario`, `id_convenio`, `id_tipo_aseguramiento`, `modalidad`).
+- **Tablas Consultadas:** `tkr_franjas_profesional`, `tkr_horarios_profesional`, `tkr_convenios`, `tkr_entidades`.
+- **Campos del Cursor (`SYS_REFCURSOR`):** `origen` (`'F'`/`'H'`), `dia_semana`, `id`, `hora_desde`, `hora_hasta`, `id_convenio`, `id_tipo_aseguramiento`, `fecha_inicial`, `fecha_final`.
+
+### 3. Información que Modifica (Escritura / DML)
+- No realiza operaciones DML (función de solo lectura).
+
+
+---
+
+## Método: f_consultar_bitmaps_rango
+
+### 1. Descripción Funcional en Lenguaje Natural
+Consulta todos los vectores `bitmap_ocupado` de un profesional en un rango de fechas (`fecha_inicio` a `fecha_fin`) en una sola consulta con predicado de rango indexable.
+
+### 2. Información que Trae (Lectura / Consultas)
+- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (`id_usuario`, `fecha_inicio`, `fecha_fin`, `id_convenio`, `id_tipo_aseguramiento`, `modalidad`).
+- **Tablas Consultadas:** `tkr_disponibilidad_bitmap`, `tkr_convenios`, `tkr_entidades`.
+- **Campos del Cursor (`SYS_REFCURSOR`):** `fecha_str` (`YYYY-MM-DD`), `bitmap_ocupado`.
+
+### 3. Información que Modifica (Escritura / DML)
+- No realiza operaciones DML (función de solo lectura).
+
+
+---
+
+## Método: f_consultar_ausencias_rango
+
+### 1. Descripción Funcional en Lenguaje Natural
+Consulta las ausencias programadas de un profesional que se solapan con un rango de fechas (`fecha_inicio` a `fecha_fin`) en una sola ejecución.
+
+### 2. Información que Trae (Lectura / Consultas)
+- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (`id_usuario`, `fecha_inicio`, `fecha_fin`).
+- **Tablas Consultadas:** `tkr_ausencias_profesional`.
+- **Campos del Cursor (`SYS_REFCURSOR`):** `fecha_inicial`, `fecha_final`.
+
+### 3. Información que Modifica (Escritura / DML)
+- No realiza operaciones DML (función de solo lectura).
