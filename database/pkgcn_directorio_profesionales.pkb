@@ -1055,33 +1055,16 @@ CREATE OR REPLACE PACKAGE BODY            pkgcn_directorio_profesionales AS
     END f_consultar_turnos_rango;
 
     -- 10. Consultar bitmaps ocupados de un profesional en un rango de fechas
+    -- Retorna bitmaps ocupados en tkr_disponibilidad_bitmap más citas ocupadas en tkr_citas
+    -- (id_estado_cita = 2 o id_estado_cita IN (1, 13) con tkr_entidades.reservar_agenda = 'S')
     FUNCTION f_consultar_bitmaps_rango (
         p_json_entrada IN CLOB
     ) RETURN SYS_REFCURSOR IS
-        v_cursor           SYS_REFCURSOR;
-        v_id_usuario       NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'));
-        v_fecha_ini        DATE := TRUNC(TO_DATE(SUBSTR(JSON_VALUE(p_json_entrada, '$.fecha_inicio'), 1, 10), 'YYYY-MM-DD'));
-        v_fecha_fin        DATE := TRUNC(TO_DATE(SUBSTR(JSON_VALUE(p_json_entrada, '$.fecha_fin'), 1, 10), 'YYYY-MM-DD'));
-        v_id_convenio      NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_convenio'));
-        v_id_tipo_aseg_in  NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_tipo_aseguramiento'));
-        v_id_tipo_aseg_eff NUMBER;
-        v_modalidad        VARCHAR2(20) := UPPER(TRIM(JSON_VALUE(p_json_entrada, '$.modalidad')));
+        v_cursor     SYS_REFCURSOR;
+        v_id_usuario NUMBER := TO_NUMBER(JSON_VALUE(p_json_entrada, '$.id_usuario'));
+        v_fecha_ini  DATE := TRUNC(TO_DATE(SUBSTR(JSON_VALUE(p_json_entrada, '$.fecha_inicio'), 1, 10), 'YYYY-MM-DD'));
+        v_fecha_fin  DATE := TRUNC(TO_DATE(SUBSTR(JSON_VALUE(p_json_entrada, '$.fecha_fin'), 1, 10), 'YYYY-MM-DD'));
     BEGIN
-        v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
-        IF v_id_convenio IS NOT NULL THEN
-            BEGIN
-                SELECT e.id_tipo_aseguramiento
-                  INTO v_id_tipo_aseg_eff
-                  FROM tkr_entidades e
-                 WHERE e.id = v_id_convenio
-                   AND ROWNUM = 1;
-            EXCEPTION
-                WHEN NO_DATA_FOUND THEN
-                    v_id_tipo_aseg_eff := v_id_tipo_aseg_in;
-            END;
-            v_id_tipo_aseg_eff := COALESCE(v_id_tipo_aseg_eff, v_id_tipo_aseg_in);
-        END IF;
-
         OPEN v_cursor FOR
             SELECT TO_CHAR(b.fecha, 'YYYY-MM-DD') AS fecha_str,
                    b.bitmap_ocupado
@@ -1089,18 +1072,42 @@ CREATE OR REPLACE PACKAGE BODY            pkgcn_directorio_profesionales AS
              WHERE b.id_usuario = v_id_usuario
                AND b.fecha >= v_fecha_ini
                AND b.fecha <  v_fecha_fin + 1
+            UNION ALL
+            SELECT TO_CHAR(ct.fecha_inicio_cita, 'YYYY-MM-DD') AS fecha_str,
+                   SUBSTR(
+                       RPAD('0', LEAST(TRUNC(((ct.fecha_inicio_cita - TRUNC(ct.fecha_inicio_cita)) * 1440) / 5), 288), '0')
+                       || RPAD(
+                              '1',
+                              GREATEST(
+                                  LEAST(
+                                      TRUNC(((NVL(ct.fecha_final_cita, ct.fecha_inicio_cita + (20 / 1440)) - TRUNC(ct.fecha_inicio_cita)) * 1440) / 5),
+                                      288
+                                  ) - LEAST(TRUNC(((ct.fecha_inicio_cita - TRUNC(ct.fecha_inicio_cita)) * 1440) / 5), 288),
+                                  1
+                              ),
+                              '1'
+                          )
+                       || RPAD('0', 288, '0'),
+                       1,
+                       288
+                   ) AS bitmap_ocupado
+              FROM tkr_citas     ct,
+                   tkr_entidades ent
+             WHERE ent.id(+) = ct.id_entidad
                AND (
-                   v_id_convenio IS NULL
-                   OR b.id_convenio IS NULL
-                   OR b.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = v_id_convenio)
+                   ct.id_profesional = v_id_usuario
+                   OR EXISTS (
+                       SELECT 1
+                         FROM tkr_cita_usuarios cu
+                        WHERE cu.id_cita            = ct.id
+                          AND cu.id_usuario_atiende = v_id_usuario
+                   )
                )
+               AND ct.fecha_inicio_cita >= v_fecha_ini
+               AND ct.fecha_inicio_cita <  v_fecha_fin + 1
                AND (
-                   v_id_tipo_aseg_eff IS NULL
-                   OR b.id_tipo_aseguramiento = v_id_tipo_aseg_eff
-               )
-               AND (
-                   v_modalidad IS NULL
-                   OR b.modalidad = v_modalidad
+                   ct.id_estado_cita = 2
+                   OR (ct.id_estado_cita IN (1, 13) AND ent.reservar_agenda = 'S')
                );
 
         RETURN v_cursor;

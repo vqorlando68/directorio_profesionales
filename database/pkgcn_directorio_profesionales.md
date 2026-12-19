@@ -182,11 +182,11 @@ Consulta todos los turnos activos de un profesional para todos los días de la s
 ## Método: f_consultar_bitmaps_rango
 
 ### 1. Descripción Funcional en Lenguaje Natural
-Consulta todos los vectores `bitmap_ocupado` de un profesional en un rango de fechas (`fecha_inicio` a `fecha_fin`) en una sola consulta con predicado de rango indexable.
+Consulta todos los vectores `bitmap_ocupado` de un profesional en un rango de fechas (`fecha_inicio` a `fecha_fin`) combinando `tkr_disponibilidad_bitmap` con las citas activas de `tkr_citas` (`id_estado_cita = 2` o `id_estado_cita IN (1, 13)` cuando `tkr_entidades.reservar_agenda = 'S'`), sin filtrar por aseguramiento, convenio o modalidad.
 
 ### 2. Información que Trae (Lectura / Consultas)
-- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (`id_usuario`, `fecha_inicio`, `fecha_fin`, `id_convenio`, `id_tipo_aseguramiento`, `modalidad`).
-- **Tablas Consultadas:** `tkr_disponibilidad_bitmap`, `tkr_convenios`, `tkr_entidades`.
+- **Parámetro de Entrada:** `p_json_entrada IN CLOB` (`id_usuario`, `fecha_inicio`, `fecha_fin`).
+- **Tablas Consultadas:** `tkr_disponibilidad_bitmap`, `tkr_citas`, `tkr_cita_usuarios`, `tkr_entidades`.
 - **Campos del Cursor (`SYS_REFCURSOR`):** `fecha_str` (`YYYY-MM-DD`), `bitmap_ocupado`.
 
 ### 3. Información que Modifica (Escritura / DML)

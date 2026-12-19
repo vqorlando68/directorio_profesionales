@@ -61,6 +61,29 @@ CREATE OR REPLACE PACKAGE BODY pkgln_directorio_profesionales AS
             END IF;
     END p_cargar_festivos_map;
 
+    -- Combinar (OR bit a bit) dos vectores bitmap_ocupado de 288 posiciones
+    FUNCTION f_combinar_bitmaps (
+        p_bm1 IN VARCHAR2,
+        p_bm2 IN VARCHAR2
+    ) RETURN VARCHAR2 IS
+        v_res VARCHAR2(288);
+    BEGIN
+        IF p_bm1 IS NULL OR INSTR(p_bm1, '1') = 0 THEN
+            RETURN NVL(p_bm2, RPAD('0', 288, '0'));
+        END IF;
+        IF p_bm2 IS NULL OR INSTR(p_bm2, '1') = 0 THEN
+            RETURN p_bm1;
+        END IF;
+
+        v_res := p_bm1;
+        FOR idx IN 1 .. LEAST(LENGTH(p_bm2), 288) LOOP
+            IF SUBSTR(p_bm2, idx, 1) = '1' AND SUBSTR(v_res, idx, 1) <> '1' THEN
+                v_res := SUBSTR(v_res, 1, idx - 1) || '1' || SUBSTR(v_res, idx + 1);
+            END IF;
+        END LOOP;
+        RETURN v_res;
+    END f_combinar_bitmaps;
+
     -- =========================================================================
     -- FUNCIONES Y PROCEDIMIENTOS AUXILIARES DE LÓGICA DE NEGOCIO (PRIVADOS)
     -- =========================================================================
@@ -306,27 +329,30 @@ CREATE OR REPLACE PACKAGE BODY pkgln_directorio_profesionales AS
             RETURN;
         END IF;
 
-        -- Regla 4: Consultar vector de slots ocupados / citas reservadas
+        -- Regla 4: Consultar y combinar (OR) todos los vectores de slots ocupados (bitmap + citas reservadas)
         DECLARE
             v_bitmap_ocupado_db VARCHAR2(288) := RPAD('0', 288, '0');
+            v_cur_bm            SYS_REFCURSOR;
+            v_json_bm_in        CLOB;
+            v_bm_fecha_str      VARCHAR2(10);
+            v_bm_val_str        VARCHAR2(288);
         BEGIN
-            BEGIN
-                SELECT b.bitmap_ocupado
-                  INTO v_bitmap_ocupado_db
-                  FROM tkr_disponibilidad_bitmap b
-                 WHERE b.id_usuario = p_id_usuario
-                   AND TRUNC(b.fecha) = TRUNC(p_fecha)
-                   AND (p_id_convenio IS NULL OR b.id_convenio IS NULL OR b.id_convenio IN (SELECT co.id FROM tkr_convenios co WHERE co.id_entidad_hijo = p_id_convenio))
-                   AND (
-                       COALESCE((SELECT e.id_tipo_aseguramiento FROM tkr_entidades e WHERE e.id = p_id_convenio AND ROWNUM = 1), p_id_tipo_aseguramiento) IS NULL
-                       OR b.id_tipo_aseguramiento = COALESCE((SELECT e.id_tipo_aseguramiento FROM tkr_entidades e WHERE e.id = p_id_convenio AND ROWNUM = 1), p_id_tipo_aseguramiento)
+            SELECT JSON_OBJECT(
+                       'id_usuario'   VALUE p_id_usuario,
+                       'fecha_inicio' VALUE TO_CHAR(TRUNC(p_fecha), 'YYYY-MM-DD'),
+                       'fecha_fin'    VALUE TO_CHAR(TRUNC(p_fecha), 'YYYY-MM-DD')
+                       RETURNING CLOB
                    )
-                   AND (p_modalidad IS NULL OR b.modalidad = p_modalidad)
-                   AND ROWNUM = 1;
-            EXCEPTION
-                WHEN NO_DATA_FOUND THEN
-                    v_bitmap_ocupado_db := RPAD('0', 288, '0');
-            END;
+              INTO v_json_bm_in
+              FROM DUAL;
+
+            v_cur_bm := pkgcn_directorio_profesionales.f_consultar_bitmaps_rango(v_json_bm_in);
+            LOOP
+                FETCH v_cur_bm INTO v_bm_fecha_str, v_bm_val_str;
+                EXIT WHEN v_cur_bm%NOTFOUND;
+                v_bitmap_ocupado_db := f_combinar_bitmaps(v_bitmap_ocupado_db, v_bm_val_str);
+            END LOOP;
+            CLOSE v_cur_bm;
 
             -- Regla 5: Generar slots e intervalos de 5 min respetando los turnos seleccionados
             v_total_slots := 0;
@@ -550,8 +576,12 @@ CREATE OR REPLACE PACKAGE BODY pkgln_directorio_profesionales AS
         LOOP
             FETCH v_cur INTO v_bm_fecha, v_bm_val;
             EXIT WHEN v_cur%NOTFOUND;
-            IF v_bm_fecha IS NOT NULL AND NOT v_bitmaps_map.EXISTS(v_bm_fecha) THEN
-                v_bitmaps_map(v_bm_fecha) := v_bm_val;
+            IF v_bm_fecha IS NOT NULL THEN
+                IF v_bitmaps_map.EXISTS(v_bm_fecha) THEN
+                    v_bitmaps_map(v_bm_fecha) := f_combinar_bitmaps(v_bitmaps_map(v_bm_fecha), v_bm_val);
+                ELSE
+                    v_bitmaps_map(v_bm_fecha) := v_bm_val;
+                END IF;
             END IF;
         END LOOP;
         CLOSE v_cur;
@@ -1683,8 +1713,12 @@ CREATE OR REPLACE PACKAGE BODY pkgln_directorio_profesionales AS
         LOOP
             FETCH v_cur INTO v_bm_fecha, v_bm_val;
             EXIT WHEN v_cur%NOTFOUND;
-            IF v_bm_fecha IS NOT NULL AND NOT v_bitmaps_map.EXISTS(v_bm_fecha) THEN
-                v_bitmaps_map(v_bm_fecha) := v_bm_val;
+            IF v_bm_fecha IS NOT NULL THEN
+                IF v_bitmaps_map.EXISTS(v_bm_fecha) THEN
+                    v_bitmaps_map(v_bm_fecha) := f_combinar_bitmaps(v_bitmaps_map(v_bm_fecha), v_bm_val);
+                ELSE
+                    v_bitmaps_map(v_bm_fecha) := v_bm_val;
+                END IF;
             END IF;
         END LOOP;
         CLOSE v_cur;
